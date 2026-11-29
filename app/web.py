@@ -3,15 +3,16 @@
 路由
 ====
 GET  /                    值班页
-GET  /api/state           轮次、队列、收发统计快照
+GET  /api/state           轮次、队列、收发与压缩统计快照
 POST /api/round/start     开新一轮（封存旧轮），body: {"source_port": N}
 POST /api/pause           暂停/恢复抓包端读包，body: {"paused": bool}
 POST /api/seal            封存当前轮但不自动开新轮
+POST /api/compression     逐包压缩开关，body: {"enabled": bool}
 GET  /api/rounds/<id>     某轮明细（逐编号：业务收到/抓到/漏抓原因）
 GET  /api/lookup?ids=1,2  按报文编号对照业务收包与各轮抓包结果
 POST /api/samples         让内置 agent 发一批样例，body:
-                          {"count", "payload_bytes", "gap_ms", "skip_every",
-                           "skip_ids"}
+                          {"count", "payload_bytes", "payload_pattern",
+                           "gap_ms", "skip_every", "skip_ids"}
 GET  /api/agent           内置 agent 状态（同源代理）
 GET  /api/agent/samples/<id>  某批样例的发送清单
 """
@@ -32,6 +33,10 @@ FORWARD_HOST = os.environ.get("FORWARD_HOST", "agent")
 FORWARD_PORT = int(os.environ.get("FORWARD_PORT", "9300"))
 QUEUE_CAPACITY = int(os.environ.get("MIRROR_QUEUE_CAPACITY", "8"))
 CAPTURE_DELAY_MS = float(os.environ.get("CAPTURE_DELAY_MS", "0"))
+COMPRESS_TIMEOUT_MS = float(os.environ.get("COMPRESS_TIMEOUT_MS", "20"))
+COMPRESS_WORKERS = int(os.environ.get("COMPRESS_WORKERS", "4"))
+# >0 时每个压缩任务额外睡眠该毫秒数，用于演练压缩结果迟到（默认关闭）。
+COMPRESS_DELAY_MS = float(os.environ.get("COMPRESS_DELAY_MS", "0"))
 AGENT_HTTP = os.environ.get("AGENT_HTTP", "http://agent:8081")
 
 
@@ -51,6 +56,9 @@ def create_console() -> Flask:
         mirror_port=MIRROR_PORT,
         forward_host=FORWARD_HOST,
         forward_port=FORWARD_PORT,
+        compression_timeout_ms=COMPRESS_TIMEOUT_MS,
+        compression_workers=COMPRESS_WORKERS,
+        compression_delay_ms=COMPRESS_DELAY_MS,
     ))
     mirror = MirrorEndpoint(hub, EndpointConfig(
         business_host="0.0.0.0",
@@ -73,7 +81,8 @@ def create_console() -> Flask:
                                business_port=business.port,
                                mirror_port=mirror.port,
                                queue_capacity=QUEUE_CAPACITY,
-                               capture_delay_ms=CAPTURE_DELAY_MS)
+                               capture_delay_ms=CAPTURE_DELAY_MS,
+                               compress_timeout_ms=COMPRESS_TIMEOUT_MS)
 
     @app.get("/api/state")
     def api_state():
@@ -82,8 +91,19 @@ def create_console() -> Flask:
         state["console"] = {
             "business": business.stats.snapshot(),
             "mirror": mirror.snapshot(),
+            "compression": business.pipeline.snapshot(),
         }
         return jsonify(state)
+
+    @app.post("/api/compression")
+    def api_compression():
+        body = request.get_json(silent=True) or {}
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            return jsonify({"error": "enabled 必须是布尔值"}), 400
+        actual = business.pipeline.set_enabled(enabled)
+        return jsonify({"ok": True, "enabled": actual,
+                        "compression": business.pipeline.snapshot()})
 
     @app.post("/api/round/start")
     def api_start_round():
@@ -152,6 +172,7 @@ def create_console() -> Flask:
             source_port = int(body.get("source_port", current.source_port))
             count = int(body.get("count", 20))
             payload_bytes = int(body.get("payload_bytes", 64))
+            payload_pattern = str(body.get("payload_pattern", "seq"))
             gap_ms = float(body.get("gap_ms", 1.0))
             skip_every = int(body.get("skip_every", 0))
             skip_ids = [int(v) for v in (body.get("skip_ids") or [])]
@@ -161,6 +182,9 @@ def create_console() -> Flask:
             return jsonify({"error": "count 必须在 1..500"}), 400
         if not 0 <= payload_bytes <= 1000:
             return jsonify({"error": "payload_bytes 必须在 0..1000"}), 400
+        if payload_pattern not in ("seq", "zero", "text"):
+            return jsonify({"error":
+                            "payload_pattern 只能是 seq/zero/text"}), 400
         if not 0 <= gap_ms <= 1000:
             return jsonify({"error": "gap_ms 必须在 0..1000"}), 400
         if not 0 <= skip_every <= 500:
@@ -175,6 +199,7 @@ def create_console() -> Flask:
                 "source_port": source_port,
                 "count": count,
                 "payload_bytes": payload_bytes,
+                "payload_pattern": payload_pattern,
                 "gap_ms": gap_ms,
                 "skip_every": skip_every,
                 "skip_ids": skip_ids,

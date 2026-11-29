@@ -1,8 +1,10 @@
-"""UDP 旁路收发端点：业务接收/转发、镜像接收。
+"""UDP 旁路收发端点：业务接收/压缩转发、镜像接收。
 
-业务端口收到报文后**先**立即转发到落地端（fire-and-forget），**再**做业务
-登记与镜像投递。镜像端口是独立 socket + 线程，只把副本交给抓包中心；两条
-路径互不阻塞，抓包暂停或镜像队列满都不会拖慢业务转发。
+业务端口收到报文后**先**立即把转发决定交给压缩管线（开关关时等价于一次
+直接 ``sendto``；开关开时压缩在后台线程池进行，业务线程不等压缩结果），
+**再**做业务登记与镜像投递。镜像端口是独立 socket + 线程，只把副本交给
+抓包中心；两条路径互不阻塞，抓包暂停、镜像队列满或压缩排队都不会拖慢
+业务收包。
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ from typing import Any
 import socket
 
 from .collector import CaptureHub
+from .compression import CompressionPipeline
 from .protocol import PacketFormatError, parse_packet
 
 RECV_BUFFER = 8 * 1024 * 1024
@@ -27,6 +30,9 @@ class EndpointConfig:
     mirror_port: int = 9101
     forward_host: str = "agent"
     forward_port: int = 9300
+    compression_timeout_ms: float = 20.0
+    compression_workers: int = 4
+    compression_delay_ms: float = 0.0
 
 
 class _Stats:
@@ -84,7 +90,7 @@ def _bind_udp(host: str, port: int) -> socket.socket:
 
 
 class BusinessEndpoint:
-    """业务 UDP 接收 -> 立即转发 -> 登记 + 旁路投递镜像。"""
+    """业务 UDP 接收 -> 压缩管线转发 -> 登记 + 旁路投递镜像。"""
 
     def __init__(self, hub: CaptureHub, cfg: EndpointConfig):
         self.hub = hub
@@ -95,6 +101,24 @@ class BusinessEndpoint:
         self._sock = _bind_udp(cfg.business_host, cfg.business_port)
         self._fwd = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._forward_enabled = bool(cfg.forward_host and cfg.forward_port)
+        # 注入式压缩耗时（默认 0）：供测试/演练稳定复现「压缩结果迟到」。
+        delay_s = max(0.0, float(cfg.compression_delay_ms)) / 1000.0
+        compressor = None
+        if delay_s:
+            from .protocol import build_compressed
+
+            def _slow_compress(data: bytes, _delay: float = delay_s) -> bytes:
+                time.sleep(_delay)
+                return build_compressed(data)
+
+            compressor = _slow_compress
+        self.pipeline = CompressionPipeline(
+            self._send_forward,
+            timeout_ms=cfg.compression_timeout_ms,
+            workers=cfg.compression_workers,
+            compressor=compressor,
+            enabled=False,
+        )
 
     @property
     def port(self) -> int:
@@ -108,6 +132,7 @@ class BusinessEndpoint:
     def stop(self) -> None:
         self._stop.set()
         self._sock.close()
+        self.pipeline.close()
         self._fwd.close()
         if self._thread:
             self._thread.join(timeout=1.0)
@@ -122,6 +147,20 @@ class BusinessEndpoint:
                 return
             self._handle(data, addr)
 
+    def _send_forward(self, data: bytes) -> None:
+        """压缩管线实际调用的发送函数；失败抛 OSError 由管线处理。"""
+        if not self._forward_enabled:
+            return
+        t0 = time.perf_counter()
+        try:
+            self._fwd.sendto(data, (self.cfg.forward_host,
+                                    self.cfg.forward_port))
+        except OSError:
+            with self.stats._lock:
+                self.stats.forward_errors += 1
+            raise
+        self.stats.add_forward((time.perf_counter() - t0) * 1e6)
+
     def _handle(self, data: bytes, addr: tuple[str, int]) -> None:
         with self.stats._lock:
             self.stats.received += 1
@@ -132,16 +171,10 @@ class BusinessEndpoint:
                 self.stats.parse_errors += 1
             return
 
-        # 1) 先转发：业务转发不依赖抓包侧、也不等任何队列。
+        # 1) 先转发：开关关时管线内等价于一次直接 sendto；开关开时压缩在
+        #    后台进行，业务线程提交后立刻返回，20ms 预算由调度线程兜底。
         if self._forward_enabled:
-            t0 = time.perf_counter()
-            try:
-                self._fwd.sendto(data, (self.cfg.forward_host,
-                                        self.cfg.forward_port))
-                self.stats.add_forward((time.perf_counter() - t0) * 1e6)
-            except OSError:
-                with self.stats._lock:
-                    self.stats.forward_errors += 1
+            self.pipeline.forward(data)
 
         # 2) 再登记 + 镜像投递（有界、不阻塞）。
         self.hub.record_business(

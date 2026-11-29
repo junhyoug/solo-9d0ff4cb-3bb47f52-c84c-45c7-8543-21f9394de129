@@ -64,7 +64,9 @@ def wait_for(fn, timeout: float = 10.0, interval: float = 0.05):
 
 
 class Stack:
-    def __init__(self, capacity: int, capture_delay_ms: float = 0.0):
+    def __init__(self, capacity: int, capture_delay_ms: float = 0.0,
+                 compress_timeout_ms: float | None = None,
+                 compress_delay_ms: float = 0.0):
         self.business_port = free_udp_port()
         self.mirror_port = free_udp_port()
         self.sink_port = free_udp_port()
@@ -72,6 +74,8 @@ class Stack:
         self.agent_port = free_tcp_port()
         self.capacity = capacity
         self.capture_delay_ms = capture_delay_ms
+        self.compress_timeout_ms = compress_timeout_ms
+        self.compress_delay_ms = compress_delay_ms
         self.procs: list[subprocess.Popen] = []
 
     def __enter__(self):
@@ -98,9 +102,12 @@ class Stack:
             "FORWARD_PORT": str(self.sink_port),
             "MIRROR_QUEUE_CAPACITY": str(self.capacity),
             "CAPTURE_DELAY_MS": str(self.capture_delay_ms),
+            "COMPRESS_DELAY_MS": str(self.compress_delay_ms),
             "AGENT_HTTP": f"http://127.0.0.1:{self.agent_port}",
             "WEB_PORT": str(self.web_port),
         })
+        if self.compress_timeout_ms is not None:
+            console_env["COMPRESS_TIMEOUT_MS"] = str(self.compress_timeout_ms)
         self.agent = subprocess.Popen(
             [PYTHON, "-m", "app.agent"], cwd=ROOT, env=agent_env,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -133,6 +140,10 @@ class Stack:
 
     def pause(self, paused: bool) -> dict:
         return http_json(f"{self.base}/api/pause", {"paused": paused})
+
+    def compression(self, enabled: bool) -> dict:
+        return http_json(f"{self.base}/api/compression",
+                         {"enabled": enabled})
 
     def send(self, **kwargs) -> dict:
         return http_json(f"{self.base}/api/samples", kwargs, timeout=60)
@@ -232,6 +243,139 @@ class HttpStackTests(unittest.TestCase):
                 self.assertIsNone(by_id[bid]["receipt"])
             for bid in rec["sent_ids"]:
                 self.assertTrue(by_id[bid]["rounds"][0]["caught"])
+
+    def test_compression_toggle_and_format_stats_over_http(self):
+        with Stack(capacity=64, compress_timeout_ms=500.0) as st:
+            port = 41013
+            st.start_round(port)
+            # 默认关闭：开关 API 回显、状态快照里压缩统计为 0。
+            off = st.compression(True)
+            self.assertTrue(off["enabled"])
+            self.assertEqual(off["compression"]["compressed_packets"], 0)
+            # 全 0 高压缩率载荷：应全部走压缩包。
+            rec = st.send(count=20, payload_bytes=300,
+                          payload_pattern="zero", gap_ms=1.0)
+            n = len(rec["sent_ids"])
+
+            def sink_compressed():
+                state = st.state() or {}
+                sink = (state.get("agent") or {}).get("sink") or {}
+                return sink.get("compressed_packets", 0)
+
+            self.assertTrue(wait_for(lambda: sink_compressed() >= n,
+                                     timeout=15))
+            state = st.state()
+            comp = state["console"]["compression"]
+            sink = state["agent"]["sink"]
+            self.assertEqual(comp["compressed_packets"], n)
+            self.assertEqual(comp["original_packets"], 0)
+            self.assertEqual(sink["compressed_packets"], n)
+            self.assertEqual(sink["original_packets"], 0)
+            self.assertEqual(sink["restore_errors"], 0)
+            # 出口与落地分格式字节数一致，且压缩确实省字节。
+            self.assertEqual(comp["compressed_udp_bytes"],
+                             sink["compressed_udp_bytes"])
+            self.assertLess(sink["compressed_udp_bytes"],
+                            330 * n)
+            # 落地端每个编号恰好收到一份。
+            self.assertEqual(sink["received"], n)
+
+            # 关掉压缩后新发的包全部按原格式。
+            st.compression(False)
+            rec2 = st.send(count=10, payload_bytes=300,
+                           payload_pattern="zero", gap_ms=1.0)
+            n2 = len(rec2["sent_ids"])
+
+            def sink_original_delta():
+                state = st.state() or {}
+                sink = (state.get("agent") or {}).get("sink") or {}
+                return sink.get("original_packets", 0)
+
+            self.assertTrue(wait_for(lambda: sink_original_delta() >= n2,
+                                     timeout=15))
+            state = st.state()
+            comp = state["console"]["compression"]
+            sink = state["agent"]["sink"]
+            self.assertEqual(comp["original_packets"], n2)
+            # 压缩包计数不增长：关闭后没有新压缩包。
+            self.assertEqual(comp["compressed_packets"], n)
+            self.assertEqual(sink["original_packets"], n2)
+
+    def test_incompressible_payload_falls_back_to_original_over_http(self):
+        with Stack(capacity=64, compress_timeout_ms=500.0) as st:
+            port = 41014
+            st.start_round(port)
+            st.compression(True)
+            rec = st.send(count=15, payload_bytes=300,
+                          payload_pattern="seq", gap_ms=1.0)
+            n = len(rec["sent_ids"])
+
+            def original_count():
+                state = st.state() or {}
+                sink = (state.get("agent") or {}).get("sink") or {}
+                return sink.get("original_packets", 0)
+
+            self.assertTrue(wait_for(lambda: original_count() >= n,
+                                     timeout=15))
+            state = st.state()
+            comp = state["console"]["compression"]
+            sink = state["agent"]["sink"]
+            self.assertEqual(sink["compressed_packets"], 0)
+            self.assertEqual(sink["original_packets"], n)
+            self.assertEqual(comp["compressed_packets"], 0)
+            self.assertEqual(comp["not_shorter_count"], n)
+            self.assertEqual(sink["restore_errors"], 0)
+
+    def test_late_compression_result_sends_original_once_over_http(self):
+        # 压缩任务注入 60ms 延迟，超过 20ms 预算：全部超时发原包，
+        # 迟到结果只计数、不重发。走的是 compose 同款 COMPRESS_DELAY_MS。
+        with Stack(capacity=64, compress_timeout_ms=20.0,
+                   compress_delay_ms=60.0) as st:
+            port = 41015
+            st.start_round(port)
+            st.compression(True)
+            rec = st.send(count=8, payload_bytes=300,
+                          payload_pattern="zero", gap_ms=3.0)
+            n = len(rec["sent_ids"])
+
+            def sink_received():
+                state = st.state() or {}
+                return ((state.get("agent") or {}).get("sink") or {}) \
+                    .get("received", 0)
+
+            self.assertTrue(wait_for(lambda: sink_received() >= n,
+                                     timeout=20))
+
+            def late_voided():
+                state = st.state() or {}
+                comp = (state.get("console") or {}).get("compression") or {}
+                return comp.get("late_results", 0)
+
+            self.assertTrue(wait_for(lambda: late_voided() >= n, timeout=20))
+            state = st.state()
+            comp = state["console"]["compression"]
+            sink = state["agent"]["sink"]
+            self.assertEqual(comp["timeout_count"], n)
+            self.assertEqual(comp["late_results"], n)
+            self.assertEqual(comp["compressed_packets"], 0)
+            self.assertEqual(comp["original_packets"], n)
+            self.assertEqual(sink["compressed_packets"], 0)
+            self.assertEqual(sink["original_packets"], n)
+            # 每个报文恰好一份，迟到结果没有造成重复发送。
+            self.assertEqual(sink["received"], n)
+            self.assertEqual(sink["restore_errors"], 0)
+
+    def test_compression_endpoint_validates_boolean(self):
+        with Stack(capacity=64) as st:
+            req = urllib.request.Request(
+                f"{st.base}/api/compression",
+                data=json.dumps({"enabled": "yes"}).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                urllib.request.urlopen(req, timeout=10)
+                self.fail("应返回 400")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 400)
 
 
 if __name__ == "__main__":

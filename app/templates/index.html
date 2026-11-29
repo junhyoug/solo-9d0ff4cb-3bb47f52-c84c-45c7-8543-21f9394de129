@@ -12,7 +12,8 @@
   <div class="sub">
     业务端口 <code>{{ business_port }}</code> ·
     镜像端口 <code>{{ mirror_port }}</code> ·
-    镜像队列上限 <code>{{ queue_capacity }}</code> 份
+    镜像队列上限 <code>{{ queue_capacity }}</code> 份 ·
+    压缩等待预算 <code>{{ compress_timeout_ms }} ms</code>
     {% if capture_delay_ms %}<span class="warn">· 抓包端处理耗时 {{ capture_delay_ms }} ms/批</span>{% endif %}
   </div>
 </header>
@@ -34,11 +35,31 @@
     </div>
   </section>
 
+  <section class="panel" id="compression-panel">
+    <h2>2. 出口逐包无损压缩</h2>
+    <div class="row">
+      <button type="button" id="compress-btn">开启压缩</button>
+      <span id="compress-state" class="badge">压缩关闭：新报文按原格式转发</span>
+    </div>
+    <p class="hint">开启后业务口照常收包，压缩在线程池进行：从收包起最多等
+      <strong>{{ compress_timeout_ms }} ms</strong>；只有「压缩封装（含新增头）比原 UDP 载荷短」才发压缩包，
+      压缩失败、没变短或超时一律发原包，迟到的压缩结果作废、不会重发。落地端对压缩包/原包逐包独立还原。</p>
+    <div id="compress-cards" class="cards"></div>
+    <p class="hint">出口口径（console 实发）与落地口径（agent 实收并还原）分列；两个方向的包数与字节数应一致。</p>
+  </section>
+
   <section class="panel">
-    <h2>2. 发一批样例</h2>
+    <h2>3. 发一批样例</h2>
     <form id="sample-form">
       <label>数量 <input id="count" type="number" min="1" max="500" value="40"></label>
-      <label>载荷字节 <input id="payload-bytes" type="number" min="0" max="1000" value="64"></label>
+      <label>载荷字节 <input id="payload-bytes" type="number" min="0" max="1000" value="200"></label>
+      <label>载荷模式
+        <select id="payload-pattern">
+          <option value="zero" selected>全 0（高压缩率）</option>
+          <option value="text">重复文本（可压缩）</option>
+          <option value="seq">近似随机（压不短，走原包）</option>
+        </select>
+      </label>
       <label>发送间隔 ms <input id="gap-ms" type="number" min="0" max="1000" step="0.5" value="2"></label>
       <label>模拟上游丢包（每 N 条不发）
         <input id="skip-every" type="number" min="0" max="500" value="0" title="0 表示不丢">
@@ -50,7 +71,7 @@
   </section>
 
   <section class="panel">
-    <h2>3. 按报文编号对照</h2>
+    <h2>4. 按报文编号对照</h2>
     <form id="lookup-form">
       <label>编号（逗号/空格分隔）<input id="lookup-ids" placeholder="例如 1,2,3,7-10"></label>
       <button type="submit">对照</button>

@@ -73,6 +73,17 @@ $("pause-btn").addEventListener("click", async () => {
   }
 });
 
+$("compress-btn").addEventListener("click", async () => {
+  const next = !((state && state.console && state.console.compression
+    && state.console.compression.enabled));
+  try {
+    await postJSON("/api/compression", { enabled: next });
+    await refresh();
+  } catch (err) {
+    alert("切换压缩失败：" + err.message);
+  }
+});
+
 $("sample-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   if (!state || !state.current_round) {
@@ -82,6 +93,7 @@ $("sample-form").addEventListener("submit", async (ev) => {
   const payload = {
     count: Number($("count").value),
     payload_bytes: Number($("payload-bytes").value),
+    payload_pattern: $("payload-pattern").value,
     gap_ms: Number($("gap-ms").value),
     skip_every: Number($("skip-every").value),
   };
@@ -265,7 +277,62 @@ async function refresh() {
   badge.className = "badge " + (paused ? "on" : "ok");
 
   renderRounds(s);
+  renderCompression(s);
   renderConsole(s);
+}
+
+function renderCompression(s) {
+  const c = (s.console && s.console.compression) || {};
+  const enabled = !!c.enabled;
+  const btn = $("compress-btn");
+  btn.textContent = enabled ? "关闭压缩" : "开启压缩";
+  const badge = $("compress-state");
+  badge.textContent = enabled
+    ? "压缩开启：新报文先试压缩（20ms 预算）"
+    : "压缩关闭：新报文按原格式转发";
+  badge.className = "badge " + (enabled ? "on" : "ok");
+
+  const sink = (s.agent && s.agent.sink) || {};
+  const totalEgressPkts = (c.compressed_packets || 0)
+    + (c.original_packets || 0);
+  const totalEgressBytes = (c.compressed_udp_bytes || 0)
+    + (c.original_udp_bytes || 0);
+  const saved = totalEgressBytes
+    ? (totalEgressBytes - ((sink.compressed_udp_bytes || 0)
+        + (sink.original_udp_bytes || 0)))
+    : 0;
+  const cardData = [
+    ["出口实发总包数", totalEgressPkts],
+    ["出口压缩包数", c.compressed_packets || 0],
+    ["出口原包数", c.original_packets || 0],
+    ["出口压缩载荷字节", c.compressed_udp_bytes || 0],
+    ["出口原包载荷字节", c.original_udp_bytes || 0],
+    ["超时发原包", c.timeout_count || 0],
+    ["没变短发原包", c.not_shorter_count || 0],
+    ["压缩失败", c.failed_count || 0],
+    ["迟到结果作废", c.late_results || 0],
+    ["收包→发出最长 μs", c.max_wait_us ?? "-"],
+    ["落地实收总包数", sink.received ?? "-"],
+    ["落地压缩包 / 原包",
+      `${sink.compressed_packets ?? "-"} / ${sink.original_packets ?? "-"}`],
+    ["落地压缩 / 原包字节",
+      `${sink.compressed_udp_bytes ?? "-"} / ${sink.original_udp_bytes ?? "-"}`],
+    ["还原失败", sink.restore_errors ?? "-"],
+  ];
+  const cards = $("compress-cards");
+  cards.innerHTML = "";
+  for (const [k, v] of cardData) {
+    const div = document.createElement("div");
+    div.className = "card";
+    div.innerHTML = `<div class="k">${k}</div><div class="v">${v}</div>`;
+    cards.appendChild(div);
+  }
+  if (totalEgressBytes && saved !== 0) {
+    const note = document.createElement("p");
+    note.className = "hint";
+    note.textContent = `注：出口与落地 UDP 载荷字节差 ${saved}（通常为在途/统计时差）；稳定后两侧应相等。`;
+    cards.appendChild(note);
+  }
 }
 
 function renderRounds(s) {
@@ -347,7 +414,8 @@ function renderConsole(s) {
       last_source_port: m.last_source_port,
     });
   $("agent-state").textContent =
-    "内置收发端: " + JSON.stringify(agent);
+    "内置收发端: " + JSON.stringify(agent) + "\n" +
+    "落地端分格式: " + JSON.stringify(agent.sink || {});
 }
 
 refresh();

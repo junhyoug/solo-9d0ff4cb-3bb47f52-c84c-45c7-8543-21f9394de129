@@ -16,15 +16,19 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Any
 
 from flask import Flask, jsonify, request
 
-from .protocol import PacketFormatError, build_packet, parse_packet
+from .protocol import (KIND_COMPRESSED, KIND_DATA, PacketFormatError,
+                       build_packet, parse_compressed, parse_packet,
+                       peek_kind)
 
 MAX_SAMPLES = 200
+# 落地端保留最近多少条「还原后的原文字节」用于无损核对（按报文编号）。
+MAX_RESTORED = 200000
 
 
 @dataclass(frozen=True)
@@ -49,10 +53,27 @@ class SampleSender:
         self.skipped_total = 0
         self.send_errors = 0
 
+    @staticmethod
+    def _build_payload(payload_bytes: int, pattern: str) -> bytes:
+        """构造样例载荷。
+
+        * ``seq``（默认，保持历史行为）：``(i*37+11) & 0xFF``，近似随机、
+          压缩率低，用来验证「没变短就发原包」；
+        * ``zero``：全 0，高压缩率，用来演示正常压缩路径；
+        * ``text``：重复 ASCII 文本，同样可压缩。
+        """
+        if pattern == "zero":
+            return b"\x00" * payload_bytes
+        if pattern == "text":
+            base = b"GSB telemetry sample; bandwidth constrained link. "
+            return (base * (payload_bytes // len(base) + 1))[:payload_bytes]
+        return bytes((i * 37 + 11) & 0xFF for i in range(payload_bytes))
+
     def send(self, *, round_token: int, source_port: int, count: int,
              payload_bytes: int = 64, gap_ms: float = 1.0,
              skip_every: int = 0,
-             skip_ids: list[int] | None = None) -> dict[str, Any]:
+             skip_ids: list[int] | None = None,
+             payload_pattern: str = "seq") -> dict[str, Any]:
         if not 0 <= int(round_token) <= 0xFFFFFFFF:
             raise ValueError("round_token 超出范围")
         if not 1024 <= int(source_port) <= 65535:
@@ -65,7 +86,9 @@ class SampleSender:
             raise ValueError("gap_ms 必须在 0..1000")
         if not 0 <= int(skip_every) <= 500:
             raise ValueError("skip_every 必须在 0..500")
-        payload = bytes((i * 37 + 11) & 0xFF for i in range(int(payload_bytes)))
+        if payload_pattern not in ("seq", "zero", "text"):
+            raise ValueError("payload_pattern 只能是 seq/zero/text")
+        payload = self._build_payload(int(payload_bytes), payload_pattern)
         skip_set = set(int(v) for v in (skip_ids or []))
 
         with self._lock:
@@ -114,6 +137,7 @@ class SampleSender:
             "source_port": int(source_port),
             "count": int(count),
             "payload_bytes": int(payload_bytes),
+            "payload_pattern": payload_pattern,
             "gap_ms": float(gap_ms),
             "skip_every": int(skip_every),
             "created_at": time.time(),
@@ -150,7 +174,18 @@ class SampleSender:
 
 
 class Sink:
-    """业务转发落地端：统计 console 转发下来的报文。"""
+    """业务转发落地端：接收压缩包与原包交错到达的流，逐包独立还原登记。
+
+    两种格式混在同一个 UDP 端口上，按 GSB1 头的 kind 分流，包与包之间
+    没有任何顺序/状态依赖：
+
+    * kind=1 原包：直接解析登记；
+    * kind=2 压缩包：zlib 解压 + 长度/CRC32 校验，还原出原 kind=1 字节后
+      再登记，任何损坏只计 ``restore_errors``，绝不登记半份数据。
+
+    两种格式分别统计实发包数与 UDP 载荷字节数；最近还原的原文字节按报文
+    编号保留，用于和发送清单做逐字节无损核对。
+    """
 
     def __init__(self, cfg: AgentConfig):
         self.cfg = cfg
@@ -158,9 +193,18 @@ class Sink:
         self._stop = threading.Event()
         self.received = 0
         self.parse_errors = 0
+        self.restore_errors = 0
+        # 两种格式各自的实发包数 / 实发 UDP 载荷字节数。
+        self.original_packets = 0
+        self.compressed_packets = 0
+        self.original_udp_bytes = 0
+        self.compressed_udp_bytes = 0
         self.last_business_id: int | None = None
+        self.last_kind: int | None = None
         self.last_at: float | None = None
         self._ids: "deque[int]" = deque(maxlen=200000)
+        # business_id -> 还原后的完整原 kind=1 字节（最近 MAX_RESTORED 条）
+        self._restored: "OrderedDict[int, bytes]" = OrderedDict()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -191,29 +235,77 @@ class Sink:
                 continue
             except OSError:
                 return
-            try:
-                pkt = parse_packet(data)
-            except PacketFormatError:
+            kind = peek_kind(data)
+            if kind == KIND_COMPRESSED:
+                self._handle_compressed(data)
+            elif kind == KIND_DATA:
+                self._handle_original(data)
+            else:
                 with self._lock:
                     self.parse_errors += 1
-                continue
+
+    def _handle_original(self, data: bytes) -> None:
+        try:
+            pkt = parse_packet(data)
+        except PacketFormatError:
             with self._lock:
-                self.received += 1
-                self.last_business_id = pkt.business_id
-                self.last_at = time.time()
-                self._ids.append(pkt.business_id)
+                self.parse_errors += 1
+            return
+        with self._lock:
+            self.received += 1
+            self.original_packets += 1
+            self.original_udp_bytes += len(data)
+            self._record_locked(pkt.business_id, data, KIND_DATA)
+
+    def _handle_compressed(self, data: bytes) -> None:
+        try:
+            pkt, original = parse_compressed(data)
+        except PacketFormatError:
+            with self._lock:
+                self.restore_errors += 1
+            return
+        with self._lock:
+            self.received += 1
+            self.compressed_packets += 1
+            self.compressed_udp_bytes += len(data)
+            # 登记与核对都以还原后的原文字节为准。
+            self._record_locked(pkt.business_id, original, KIND_COMPRESSED)
+
+    def _record_locked(self, business_id: int, original: bytes,
+                       kind: int) -> None:
+        self.last_business_id = business_id
+        self.last_kind = kind
+        self.last_at = time.time()
+        self._ids.append(business_id)
+        self._restored[business_id] = original
+        self._restored.move_to_end(business_id)
+        while len(self._restored) > MAX_RESTORED:
+            self._restored.popitem(last=False)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            return {"received": self.received,
-                    "parse_errors": self.parse_errors,
-                    "last_business_id": self.last_business_id,
-                    "last_at": self.last_at,
-                    "distinct_ids": len(set(self._ids))}
+            return {
+                "received": self.received,
+                "parse_errors": self.parse_errors,
+                "restore_errors": self.restore_errors,
+                "original_packets": self.original_packets,
+                "compressed_packets": self.compressed_packets,
+                "original_udp_bytes": self.original_udp_bytes,
+                "compressed_udp_bytes": self.compressed_udp_bytes,
+                "last_business_id": self.last_business_id,
+                "last_kind": self.last_kind,
+                "last_at": self.last_at,
+                "distinct_ids": len(set(self._ids)),
+            }
 
     def ids(self) -> set[int]:
         with self._lock:
             return set(self._ids)
+
+    def restored(self, business_id: int) -> bytes | None:
+        """取某报文编号还原后的原 kind=1 字节（无损核对用）。"""
+        with self._lock:
+            return self._restored.get(business_id)
 
 
 def http_post_json(url: str, payload: dict[str, Any],
@@ -287,6 +379,7 @@ def create_agent(cfg: AgentConfig | None = None) -> Flask:
                 gap_ms=float(body.get("gap_ms", 1.0)),
                 skip_every=int(body.get("skip_every", 0)),
                 skip_ids=[int(v) for v in (body.get("skip_ids") or [])],
+                payload_pattern=str(body.get("payload_pattern", "seq")),
             )
         except (TypeError, ValueError) as exc:
             return jsonify({"error": str(exc)}), 400

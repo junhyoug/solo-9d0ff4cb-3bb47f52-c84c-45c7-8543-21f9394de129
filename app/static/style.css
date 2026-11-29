@@ -60,7 +60,7 @@ main {
 
 form { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; }
 label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 12px; }
-input {
+input, select {
   background: var(--panel-2);
   border: 1px solid var(--line);
   color: var(--fg);
@@ -69,7 +69,8 @@ input {
   font: inherit;
   min-width: 90px;
 }
-input:focus { outline: 1px solid var(--accent); }
+input:focus, select:focus { outline: 1px solid var(--accent); }
+select option { background: var(--panel-2); color: var(--fg); }
 #lookup-ids { min-width: 280px; }
 #source-port { min-width: 110px; }
 
