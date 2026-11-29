@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UDP 旁路抓包台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>UDP 旁路抓包台</h1>
+  <div class="sub">
+    业务端口 <code>{{ business_port }}</code> ·
+    镜像端口 <code>{{ mirror_port }}</code> ·
+    镜像队列上限 <code>{{ queue_capacity }}</code> 份
+    {% if capture_delay_ms %}<span class="warn">· 抓包端处理耗时 {{ capture_delay_ms }} ms/批</span>{% endif %}
+  </div>
+</header>
+
+<main>
+  <section class="panel" id="controls">
+    <h2>1. 选源端口开抓</h2>
+    <form id="round-form">
+      <label>源端口
+        <input id="source-port" name="source_port" type="number" min="1024" max="65535" value="40000" required>
+      </label>
+      <button type="submit" class="primary">开新一轮并封存旧轮</button>
+      <button type="button" id="seal-btn">仅封存当前轮</button>
+    </form>
+    <p class="hint">「开新一轮」会立即封存上一轮：旧轮已匹配但尚未记下的副本一律计为漏抓；旧轮在途副本不会改动封存结果，也不会占用新队列。</p>
+    <div class="row">
+      <button type="button" id="pause-btn">暂停抓包端读包</button>
+      <span id="pause-state" class="badge">读包中</span>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>2. 发一批样例</h2>
+    <form id="sample-form">
+      <label>数量 <input id="count" type="number" min="1" max="500" value="40"></label>
+      <label>载荷字节 <input id="payload-bytes" type="number" min="0" max="1000" value="64"></label>
+      <label>发送间隔 ms <input id="gap-ms" type="number" min="0" max="1000" step="0.5" value="2"></label>
+      <label>模拟上游丢包（每 N 条不发）
+        <input id="skip-every" type="number" min="0" max="500" value="0" title="0 表示不丢">
+      </label>
+      <button type="submit" class="primary">发送样例</button>
+    </form>
+    <p class="hint">样例以当前轮的源端口发出；「每 N 条不发」只存在于发送清单里，用来区分<strong>遥测丢包</strong>（业务也没收到）。</p>
+    <div id="sample-result" class="result"></div>
+  </section>
+
+  <section class="panel">
+    <h2>3. 按报文编号对照</h2>
+    <form id="lookup-form">
+      <label>编号（逗号/空格分隔）<input id="lookup-ids" placeholder="例如 1,2,3,7-10"></label>
+      <button type="submit">对照</button>
+      <button type="button" id="lookup-all-btn">对照最近一批</button>
+    </form>
+    <div id="lookup-summary" class="summary"></div>
+    <div class="table-wrap"><table id="lookup-table">
+      <thead><tr>
+        <th>报文编号</th><th>批次</th><th>业务收包</th><th>收包时间</th>
+        <th>各轮抓包</th><th>结论</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table></div>
+  </section>
+
+  <section class="panel">
+    <h2>轮次与队列</h2>
+    <div id="round-summary" class="cards"></div>
+    <div class="table-wrap"><table id="round-table">
+      <thead><tr>
+        <th>轮次</th><th>源端口</th><th>状态</th><th>业务收到</th><th>抓到</th>
+        <th>队列满丢弃</th><th>封存清出</th><th>漏抓</th><th>封存后在途</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <p class="hint">漏抓 = 业务已收到、抓包没记下。原因分三类：队列满、封存时仍在队列、封存时业务已匹配但未记下。</p>
+  </section>
+
+  <section class="panel">
+    <h2>收发端状态</h2>
+    <pre id="agent-state" class="mono"></pre>
+    <pre id="console-state" class="mono"></pre>
+  </section>
+</main>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
